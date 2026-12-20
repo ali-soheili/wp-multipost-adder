@@ -93,7 +93,7 @@ Failed images can be retried. Then the normal Add Multiple Posts page opens, fil
 - **Backup model (optional):** when the main model is overloaded (“high demand”), each image is retried twice automatically and then sent to the backup model.
 - **Language, title length, description length, default prompt.**
 
-Images are scaled down to at most 1568 px before sending. AI writing needs internet access.
+Images are scaled down to at most 1568 px before sending. Offloaded media (images moved to a CDN or cloud storage by plugins such as WP Offload Media) works too: when an image is not on the server, it is downloaded from its CDN URL first. AI writing needs internet access.
 
 ## Setup files (import / export)
 

@@ -624,8 +624,7 @@ class MPA_AI {
         $image = self::image_payload($attachment_id);
         if (is_wp_error($image)) wp_send_json_error(['message' => $image->get_error_message()]);
 
-        $file_name = pathinfo((string) get_attached_file($attachment_id), PATHINFO_FILENAME);
-        $file_name = preg_replace('/-(scaled|rotated|\d+x\d+)$/', '', $file_name);
+        $file_name = self::attachment_file_name($attachment_id);
 
         // The rest of the series, so similar images don't all get the same title.
         $context = self::read_context();
@@ -673,10 +672,10 @@ class MPA_AI {
             // Smaller images in a group: plenty for titles, and keeps the request fast.
             $payload = self::image_payload($id, 1024);
             if (is_wp_error($payload)) wp_send_json_error(['message' => $payload->get_error_message(), 'code' => 'mpa_ai_file']);
-            $file_name = pathinfo((string) get_attached_file($id), PATHINFO_FILENAME);
+
             $images[] = [
                 'payload' => $payload,
-                'file_name' => preg_replace('/-(scaled|rotated|\d+x\d+)$/', '', $file_name),
+                'file_name' => self::attachment_file_name($id),
                 'hint' => self::clean_hint($hints[$i] ?? ''),
             ];
         }
@@ -856,17 +855,39 @@ class MPA_AI {
     }
 
     /**
-     * The image as base64, scaled down to at most 1568px (enough for both
-     * providers, keeps requests small and cheap).
+     * The image as base64, scaled down to at most $max_side px (keeps requests
+     * small and cheap).
+     *
+     * Works with media offloaded to a CDN or cloud storage (WP Offload Media,
+     * Media Cloud, etc.): when the file is not on this server, or cannot be
+     * opened from where it is, the image is downloaded from its public URL.
      *
      * @return array{mime:string,data:string}|WP_Error
      */
     private static function image_payload($attachment_id, $max_side = 1568) {
         $file = get_attached_file($attachment_id);
-        if (!$file || !file_exists($file)) {
-            return new WP_Error('mpa_ai_file', __('The image file could not be found on the server.', 'multi-post-adder'));
+        $is_local = $file && strpos($file, '://') === false && @is_readable($file);
+
+        if ($is_local) {
+            $result = self::encode_image_file($file, $max_side, get_post_mime_type($attachment_id));
+            if (!is_wp_error($result)) return $result;
         }
 
+        // Not on this server (offloaded), or a stream path such as s3://… the image tools can't open.
+        $downloaded = self::download_attachment($attachment_id, $max_side);
+        if (is_wp_error($downloaded)) {
+            return $is_local
+                ? new WP_Error('mpa_ai_file', __('The image could not be prepared for the AI (unsupported format or too large).', 'multi-post-adder'))
+                : $downloaded;
+        }
+
+        $result = self::encode_image_file($downloaded, $max_side, '');
+        @unlink($downloaded);
+        return $result;
+    }
+
+    /** Resizes a local image file and returns it as base64 JPEG (or the original, if small enough). */
+    private static function encode_image_file($file, $max_side, $mime) {
         $editor = wp_get_image_editor($file);
         if (!is_wp_error($editor)) {
             $size = $editor->get_size();
@@ -885,13 +906,98 @@ class MPA_AI {
             @unlink($tmp);
         }
 
-        // Fallback: send the original if it is a supported type and not too big.
-        $mime = get_post_mime_type($attachment_id);
-        if (in_array($mime, ['image/jpeg', 'image/png', 'image/gif', 'image/webp'], true) && filesize($file) <= 4 * MB_IN_BYTES) {
+        // Fallback: send the file as it is, if it is a supported type and not too big.
+        if (!$mime) {
+            $info = @getimagesize($file);
+            $mime = is_array($info) && !empty($info['mime']) ? $info['mime'] : '';
+        }
+        if (in_array($mime, ['image/jpeg', 'image/png', 'image/gif', 'image/webp'], true) && @filesize($file) <= 4 * MB_IN_BYTES) {
             return ['mime' => $mime, 'data' => base64_encode(file_get_contents($file))];
         }
 
         return new WP_Error('mpa_ai_file', __('The image could not be prepared for the AI (unsupported format or too large).', 'multi-post-adder'));
+    }
+
+    /**
+     * The image's public URLs, best size first: a size close to what the AI
+     * needs, then larger ones, then the original. Offload plugins rewrite these
+     * to their CDN / cloud URLs. Public for testing.
+     */
+    public static function attachment_urls($attachment_id, $max_side = 1568) {
+        $sizes = $max_side <= 1024 ? ['large', '1536x1536', '2048x2048', 'full'] : ['1536x1536', '2048x2048', 'full', 'large'];
+        $urls = [];
+        foreach ($sizes as $size) {
+            $src = wp_get_attachment_image_src($attachment_id, $size);
+            if (is_array($src) && !empty($src[0])) $urls[] = $src[0];
+        }
+        $original = wp_get_attachment_url($attachment_id);
+        if ($original) $urls[] = $original;
+
+        $clean = [];
+        foreach ($urls as $url) {
+            $url = trim((string) $url);
+            if (strpos($url, '//') === 0) {
+                $url = set_url_scheme($url);                 // protocol-relative CDN URL
+            } elseif ($url !== '' && $url[0] === '/') {
+                $url = home_url($url);                       // site-relative URL
+            }
+            if (preg_match('#^https?://#i', $url) && !in_array($url, $clean, true)) $clean[] = $url;
+        }
+        return $clean;
+    }
+
+    /**
+     * Downloads the image from its public URL into a temporary file.
+     *
+     * @return string|WP_Error Path of the temporary file.
+     */
+    private static function download_attachment($attachment_id, $max_side) {
+        $urls = self::attachment_urls($attachment_id, $max_side);
+        if (!$urls) {
+            return new WP_Error('mpa_ai_file', __('The image file could not be found on the server, and it has no public URL to download it from.', 'multi-post-adder'));
+        }
+
+        $last_error = '';
+        foreach ($urls as $url) {
+            $tmp = wp_tempnam('mpa-ai-download');
+            if (!$tmp) break;
+
+            // The URL comes from WordPress itself (the media library), so a normal
+            // request is used; the site as Referer gets past CDN hotlink protection.
+            $response = wp_remote_get($url, [
+                'timeout' => 30,
+                'redirection' => 3,
+                'stream' => true,
+                'filename' => $tmp,
+                'headers' => ['Referer' => home_url('/')],
+            ]);
+
+            if (is_wp_error($response)) {
+                $last_error = $response->get_error_message();
+            } elseif ((int) wp_remote_retrieve_response_code($response) !== 200) {
+                $last_error = 'HTTP ' . (int) wp_remote_retrieve_response_code($response);
+            } elseif (!@getimagesize($tmp)) {
+                $last_error = __('the address did not return an image', 'multi-post-adder');
+            } else {
+                return $tmp;
+            }
+            @unlink($tmp);
+        }
+
+        return new WP_Error('mpa_ai_file', sprintf(
+            /* translators: 1: host name, e.g. cdn.example.com, 2: technical reason */
+            __('The image is not stored on this server and could not be downloaded from %1$s (%2$s).', 'multi-post-adder'),
+            wp_parse_url($urls[0], PHP_URL_HOST),
+            $last_error
+        ));
+    }
+
+    /** File name without extension and WordPress size suffixes, for the prompt. */
+    private static function attachment_file_name($attachment_id) {
+        $path = (string) get_attached_file($attachment_id);
+        if ($path === '') $path = (string) wp_parse_url((string) wp_get_attachment_url($attachment_id), PHP_URL_PATH);
+        $name = pathinfo($path, PATHINFO_FILENAME);
+        return preg_replace('/-(scaled|rotated|\d+x\d+)$/', '', $name);
     }
 
     /*

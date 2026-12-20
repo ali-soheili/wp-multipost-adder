@@ -1,7 +1,7 @@
 
 msgid ""
 msgstr ""
-"Project-Id-Version: Multi Post Adder 1.19\n"
+"Project-Id-Version: Multi Post Adder 1.20\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-07-08 00:00+0000\n"
 "PO-Revision-Date: 2026-07-08 00:00+0000\n"
@@ -942,4 +942,14 @@ msgstr "راهنمای تصویر %d"
 #, php-format, python-format
 msgid "Hint: %s"
 msgstr "راهنما: %s"
+
+msgid "The image file could not be found on the server, and it has no public URL to download it from."
+msgstr "فایل تصویر روی سرور پیدا نشد و نشانی عمومی‌ای هم برای دانلود آن وجود ندارد."
+
+msgid "the address did not return an image"
+msgstr "نشانی، تصویری برنگرداند"
+
+#, php-format
+msgid "The image is not stored on this server and could not be downloaded from %1$s (%2$s)."
+msgstr "تصویر روی این سرور ذخیره نشده و دانلود آن از %1$s ممکن نشد (%2$s)."
 
